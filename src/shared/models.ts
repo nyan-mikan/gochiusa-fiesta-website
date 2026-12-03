@@ -75,7 +75,7 @@ export const scriptOperation=z.discriminatedUnion('type',[
  z.object({...operationBase,type:z.literal('script.lock'),expectedVersion:ver,expectedSeq:pos,programVersion:ver,locked:z.boolean(),reason:z.string().max(1000)}).strict(),
 ]);
 export type ScriptOperation=z.infer<typeof scriptOperation>;
-export const programInput=z.object({operation_id:id,expectedVersion:ver,starts_at:z.string().datetime().nullable(),items:z.array(z.object({id,revision_id:id.nullable(),custom_name:short.nullable(),custom_type:short.nullable(),custom_duration:z.number().int().min(1).max(86400).nullable(),notes:z.string().max(1000)}).strict()).max(500)}).strict();
+export const programInput=z.object({operation_id:id,expectedVersion:ver,starts_at:z.string().datetime().nullable(),items:z.array(z.object({id,revision_id:id.nullable(),custom_name:short.nullable().default(null),custom_type:short.nullable(),custom_duration:z.number().int().min(1).max(86400).nullable(),notes:z.string().max(1000)}).strict()).max(500)}).strict();
 export type ProgramInput=z.infer<typeof programInput>;
 export const characterOperation=z.discriminatedUnion('type',[
  z.object({...operationBase,type:z.literal('character.add'),id,name:short.min(1),color:z.string().regex(/^#[0-9a-fA-F]{6}$/),list_id:id.nullable(),avatar:avatarInput.optional()}).strict(),

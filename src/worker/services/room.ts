@@ -13,12 +13,14 @@ export async function context(env:Env,eventId:string){
  const p=await first<Program>(env.DB,'SELECT * FROM programs WHERE event_id=?',eventId);if(!p)throw new AppError(404,'活动节目单不存在');
  const d=await first<ScriptDocument>(env.DB,'SELECT * FROM script_documents WHERE program_id=?',p.id);if(!d)throw new AppError(404,'主持稿不存在');return {p,d};
 }
+const programTitleSql = "COALESCE(r.title, pi.custom_name, '节目 ' || (pi.position + 1))";
+
 export async function snapshot(env:Env,eventId:string):Promise<Snapshot>{
  const {p}=await context(env,eventId);const r=await env.DB.batch<unknown>([
   sql(env.DB,'SELECT * FROM programs WHERE id=?',p.id),
-  sql(env.DB,"SELECT pi.*,COALESCE(r.title,pi.custom_name) AS title,COALESCE(CASE WHEN r.type='其他' AND r.type_other<>'' THEN '其他：'||r.type_other ELSE r.type END,pi.custom_type) AS type,COALESCE(r.duration_seconds,pi.custom_duration) AS duration_seconds FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.program_id=? ORDER BY pi.position",p.id),
+  sql(env.DB,`SELECT pi.*,${programTitleSql} AS title,COALESCE(CASE WHEN r.type='其他' AND r.type_other<>'' THEN '其他：'||r.type_other ELSE r.type END,pi.custom_type) AS type,COALESCE(r.duration_seconds,pi.custom_duration) AS duration_seconds FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.program_id=? ORDER BY pi.position`,p.id),
   sql(env.DB,'SELECT * FROM script_documents WHERE program_id=?',p.id),
-  sql(env.DB,"SELECT b.id,b.document_id,CASE WHEN b.auto_generated=1 AND b.before_program_item_id IS NOT NULL THEN COALESCE(r.title,pi.custom_name,b.title) ELSE b.title END AS title,b.scene,b.before_program_item_id,b.at_end,b.at_start,b.auto_generated,b.opening,b.anchor_label,b.position,b.estimated_seconds,b.version,b.deleted_at FROM script_blocks b JOIN script_documents d ON d.id=b.document_id LEFT JOIN program_items pi ON pi.id=b.before_program_item_id LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE d.program_id=? AND b.deleted_at IS NULL ORDER BY b.position",p.id),
+  sql(env.DB,`SELECT b.id,b.document_id,CASE WHEN b.auto_generated=1 AND b.before_program_item_id IS NOT NULL THEN ${programTitleSql} ELSE b.title END AS title,b.scene,b.before_program_item_id,b.at_end,b.at_start,b.auto_generated,b.opening,b.anchor_label,b.position,b.estimated_seconds,b.version,b.deleted_at FROM script_blocks b JOIN script_documents d ON d.id=b.document_id LEFT JOIN program_items pi ON pi.id=b.before_program_item_id LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE d.program_id=? AND b.deleted_at IS NULL ORDER BY b.position`,p.id),
   sql(env.DB,'SELECT '+lineProjection+' FROM script_lines l JOIN script_blocks b ON b.id=l.block_id JOIN script_documents d ON d.id=b.document_id WHERE d.program_id=? AND l.deleted_at IS NULL AND b.deleted_at IS NULL ORDER BY l.position',p.id),
   sql(env.DB,"SELECT c.id,c.stable_key,c.event_id,c.kind,c.name,c.japanese_name,COALESCE(o.color,c.color) AS color,c.archived,c.version,COALESCE(o.display_name,c.name) AS display_name,COALESCE(o.hidden,0) AS hidden,COALESCE(o.favorite,0) AS favorite,COALESCE(o.version,0) AS override_version,(SELECT json_group_array(alias) FROM character_aliases WHERE character_id=c.id) AS aliases_json,(SELECT json_group_array(json_object('url',url,'verification',verification)) FROM character_sources WHERE character_id=c.id) AS sources_json FROM characters c LEFT JOIN event_character_overrides o ON o.character_id=c.id AND o.event_id=? WHERE c.event_id IS NULL OR c.event_id=? ORDER BY c.kind,c.name",eventId,eventId),
   sql(env.DB,'SELECT * FROM character_lists WHERE event_id=? ORDER BY position',eventId),
@@ -108,7 +110,7 @@ export async function scriptMutation(env:Env,sessionHash:string,eventId:string,i
   statements.push(guard(env.DB,key+'-entity','EXISTS(SELECT 1 FROM script_documents WHERE id=? AND structure_version=?)',d.id,op.expectedVersion));
   if(op.at_start&&(op.at_end||op.before_program_item_id))throw new AppError(422,'开场段落必须位于节目之前');
   if(!op.at_end && !op.at_start && !op.before_program_item_id)throw new AppError(422,'请指定段落位置');
-  const item=op.before_program_item_id?await first<{title:string}>(env.DB,'SELECT COALESCE(r.title,pi.custom_name) AS title FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.id=? AND pi.program_id=?',op.before_program_item_id,p.id):null;
+  const item=op.before_program_item_id?await first<{title:string}>(env.DB,`SELECT ${programTitleSql} AS title FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.id=? AND pi.program_id=?`,op.before_program_item_id,p.id):null;
   if(op.before_program_item_id && !item)throw new AppError(422,'位置不属于本节目单');
   const pos=(await first<{n:number}>(env.DB,'SELECT COALESCE(MAX(position),-1)+1 AS n FROM script_blocks WHERE document_id=?',d.id))?.n??0;
   statements.push(sql(env.DB,'INSERT INTO script_blocks(id,document_id,title,before_program_item_id,at_end,at_start,opening,anchor_label,position) VALUES(?,?,?,?,?,?,?,?,?)',op.id,d.id,op.title,op.before_program_item_id,Number(op.at_end),Number(!!op.at_start),Number(op.opening),item?.title??(op.at_start?'贺年祭开始':'节目之后'),pos),sql(env.DB,'UPDATE script_documents SET structure_version=structure_version+1 WHERE id=?',d.id));result.id=op.id;result.structure_version=d.structure_version+1;
@@ -119,7 +121,7 @@ export async function scriptMutation(env:Env,sessionHash:string,eventId:string,i
    if(op.at_start&&(op.at_end||op.before_program_item_id))throw new AppError(422,'开场段落必须位于节目之前');
    if(!op.at_end && !op.at_start && !op.before_program_item_id)throw new AppError(422,'请重新定位段落');
    if(b.auto_generated&&(op.before_program_item_id!==b.before_program_item_id||op.at_end!==!!b.at_end||!!op.at_start!==!!b.at_start||op.opening!==!!b.opening))throw new AppError(422,'自动段落的位置由节目编排管理');
-   const target=op.before_program_item_id?await first<{title:string}>(env.DB,'SELECT COALESCE(r.title,pi.custom_name) AS title FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.id=? AND pi.program_id=?',op.before_program_item_id,p.id):null;
+   const target=op.before_program_item_id?await first<{title:string}>(env.DB,`SELECT ${programTitleSql} AS title FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.id=? AND pi.program_id=?`,op.before_program_item_id,p.id):null;
    if(op.before_program_item_id&&!target)throw new AppError(422,'位置不属于本节目单');
    statements.push(sql(env.DB,'UPDATE script_blocks SET title=?,before_program_item_id=?,at_end=?,at_start=?,position=?,estimated_seconds=?,opening=?,anchor_label=?,scene=?,version=version+1 WHERE id=?',b.auto_generated?b.title:op.title,op.before_program_item_id,Number(op.at_end),Number(!!op.at_start),b.auto_generated?b.position:op.position,op.estimated_seconds,Number(op.opening),target?.title??(op.at_start?'贺年祭开始':'节目之后'),op.scene??b.scene??'',b.id));
   }else{
@@ -162,8 +164,9 @@ export async function programMutation(env:Env,sessionHash:string,eventId:string,
   }
   op.items.forEach((item,i)=>{
    const existing=snap.items.find(x=>x.id===item.id);if(existing && existing.revision_id!==item.revision_id)throw new AppError(422,'节目引用不能被替换，请移除后重新添加');
-   if(existing)statements.push(sql(env.DB,'UPDATE program_items SET position=?,notes=?,custom_name=?,custom_type=?,custom_duration=? WHERE id=?',i,item.notes,item.custom_name,item.custom_type,item.custom_duration,item.id));
-   else statements.push(sql(env.DB,'INSERT INTO program_items VALUES(?,?,?,?,?,?,?,?)',item.id,p.id,i,item.revision_id,item.custom_name,item.custom_type,item.custom_duration,item.notes));
+   const customName=item.revision_id ? item.custom_name : item.custom_name || null;
+   if(existing)statements.push(sql(env.DB,'UPDATE program_items SET position=?,notes=?,custom_name=?,custom_type=?,custom_duration=? WHERE id=?',i,item.notes,customName,item.custom_type,item.custom_duration,item.id));
+   else statements.push(sql(env.DB,'INSERT INTO program_items VALUES(?,?,?,?,?,?,?,?)',item.id,p.id,i,item.revision_id,customName,item.custom_type,item.custom_duration,item.notes));
   });
   statements.push(...automaticBlocks(env.DB,d.id),sql(env.DB,'UPDATE programs SET version=version+1,starts_at=? WHERE id=?',op.starts_at,p.id),sql(env.DB,'UPDATE script_documents SET structure_version=structure_version+1 WHERE id=?',d.id));
  }
