@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo} from '../lib/undo';
 import {onMounted,onBeforeUnmount,ref,computed,watch} from 'vue';
 import {onBeforeRouteLeave} from 'vue-router';
 import type {User} from '../../shared/models';
@@ -7,6 +8,7 @@ import {generateLoginKey,type KeyChallenge,type KeyInfo} from '../lib/private-ke
 import {confirmAction} from '../lib/dialog';
 const nickname=ref(session.user?.nickname??''),profileBusy=ref(false),profileError=ref(''),profileNotice=ref('');
 const savedNickname=ref(nickname.value),profileDirty=computed(()=>nickname.value!==savedNickname.value);watch(nickname,()=>profileNotice.value='',{flush:'sync'});
+watchUndo(()=>nickname.value,value=>nickname.value=value,{ready:()=>!profileBusy.value});
 async function saveNickname(){if(profileBusy.value)return;profileBusy.value=true;profileError.value='';profileNotice.value='';try{const response=await api<{user:User}>('/api/account/profile',{nickname:nickname.value},'PUT');session.user=response.user;nickname.value=response.user.nickname;savedNickname.value=nickname.value;profileNotice.value='昵称已保存';}catch(e){profileError.value=(e as Error).message;}finally{profileBusy.value=false;}}
 const current=ref<KeyInfo|null>(null),loading=ref(true),busy=ref(false),challenge=ref<KeyChallenge|null>(null),code=ref(''),accepted=ref(false),downloadReady=ref(false),downloaded=ref(false),error=ref(''),cooldown=ref(0);
 let privateFile:string|null=null,timer:ReturnType<typeof setInterval>|undefined;

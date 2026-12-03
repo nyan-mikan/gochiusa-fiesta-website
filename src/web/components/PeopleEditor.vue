@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo} from '../lib/undo';
 import MatchSelect from './MatchSelect.vue';
 import {ref,watch} from 'vue';import type {SubmissionDraft,RoleOption} from '../../shared/models';
 const props=defineProps<{form:SubmissionDraft;roles:RoleOption[];labels?:Record<string,string>;editable:boolean;errors?:{path:(string|number)[];message:string}[]}>();const emit=defineEmits<{change:[people:Pick<SubmissionDraft,'contact'|'uploader'|'contributors'>]}>();
@@ -11,6 +12,11 @@ watch([rows,contact,uploader],sync,{deep:true});
 function add(){rows.value.push({key:crypto.randomUUID(),name:'',uid:'',staff:true,role_option_id:null,work_detail:'',role_other:''});}
 function move(i:number,d:number){const j=i+d;if(j<0||j>=rows.value.length)return;[rows.value[i],rows.value[j]]=[rows.value[j]!,rows.value[i]!];}
 const root=ref<HTMLElement>(),removed=ref<{row:Person;index:number;contact:boolean;uploader:boolean}[]>([]);
+watchUndo(
+ () => ({rows:rows.value,contact:contact.value,uploader:uploader.value,removed:removed.value}),
+ old=>{rows.value=old.rows;contact.value=old.contact;uploader.value=old.uploader;removed.value=old.removed;},
+ {ready:()=>props.editable},
+);
 function remove(p:Person){removed.value.push({row:structuredClone({...p}),index:rows.value.indexOf(p),contact:contact.value===p.key,uploader:uploader.value===p.key});rows.value=rows.value.filter(r=>r.key!==p.key);if(contact.value===p.key)contact.value='';if(uploader.value===p.key)uploader.value='';}
 function undo(){const old=removed.value.pop();if(!old)return;rows.value.splice(old.index,0,old.row);if(old.contact&&!contact.value)contact.value=old.row.key;if(old.uploader&&!uploader.value)uploader.value=old.row.key;}
 function issues(p:Person){const index=rows.value.filter(r=>r.staff).findIndex(r=>r.key===p.key);return props.errors?.filter(e=>e.path[0]==='contributors'&&e.path[1]===index)??[];}

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo} from '../lib/undo';
 import {computed,ref,onBeforeUnmount} from 'vue';
 import type {Character,CharacterList} from '../../shared/models';
 import {api,ApiError} from '../lib/api';
@@ -7,9 +8,10 @@ import ModalDialog from './ModalDialog.vue';
 import CharacterAvatar from './CharacterAvatar.vue';
 
 const props=defineProps<{eventId:string;list:CharacterList;characters:Character[]}>();
-const emit=defineEmits<{close:[];added:[count:number,eventId:string,name:string];busy:[value:boolean]}>();
+const emit=defineEmits<{close:[];added:[count:number,eventId:string,list:CharacterList,members:string[]];busy:[value:boolean]}>();
 const eventId=props.eventId,baseline=ref({...props.list,members:[...props.list.members]}),characters=ref([...props.characters]);
 const query=ref(''),selected=ref<string[]>([]),busy=ref(false),error=ref(''),notice=ref(''),conflict=ref(false),unavailable=ref(false);
+watchUndo(()=>selected.value,value=>selected.value=value,{ready:()=>!busy.value&&!conflict.value&&!unavailable.value,scope:()=>baseline.value.version});
 const candidates=computed(()=>orderCharacters(characters.value.filter(c=>c.id!=='aux-narrator'&&!c.archived&&!baseline.value.members.includes(c.id))));
 const visible=computed(()=>{const key=query.value.trim().toLocaleLowerCase();return candidates.value.filter(c=>[c.name,c.display_name??'',c.japanese_name,...c.aliases??[]].some(name=>name.toLocaleLowerCase().includes(key)));});
 const remaining=computed(()=>Math.max(0,300-baseline.value.members.length));
@@ -37,7 +39,7 @@ async function add(){
  const list=baseline.value,payload={type:'list.update',id:list.id,expectedVersion:list.version,name:list.name,archived:false,position:list.position,members:[...list.members,...chosen]},key=JSON.stringify(payload);
  if(previousRequest?.key!==key)previousRequest={key,operation_id:crypto.randomUUID()};
  setBusy(true);error.value='';notice.value='';
- try{await api('/api/admin/events/'+eventId+'/characters/operations',{...payload,operation_id:previousRequest.operation_id});if(!disposed)emit('added',chosen.length,eventId,list.name);}
+ try{await api('/api/admin/events/'+eventId+'/characters/operations',{...payload,operation_id:previousRequest.operation_id});if(!disposed)emit('added',chosen.length,eventId,list,payload.members);}
  catch(e){if(e instanceof ApiError&&e.status===409){conflict.value=true;error.value='列表或角色资料已被其他人修改，你的选择已保留。请先刷新列表，核对后再添加。';}else error.value=(e as Error).message;}
  finally{setBusy(false);}
 }

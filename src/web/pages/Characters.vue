@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo,useUndo} from '../lib/undo';
 import ModalDialog from '../components/ModalDialog.vue';
 import CharacterListAdd from '../components/CharacterListAdd.vue';
 import CharacterAvatar from '../components/CharacterAvatar.vue';
@@ -15,6 +16,12 @@ const avatarBusy=computed(()=>preparingAvatars.value.length>0);
 function avatarPreparing(key:string,value:boolean){preparingAvatars.value=preparingAvatars.value.filter(x=>x!==key);if(value)preparingAvatars.value.push(key);}
 let loadSequence=0,loadedEventId='';
 const chars=ref<Character[]>([]),lists=ref<CharacterList[]>([]),query=ref(''),listId=ref(''),showHidden=ref(false),error=ref(''),notice=ref(''),busy=ref(false),newNames=ref(''),newList=ref(''),color=ref('#80636f'),editing=ref<Character|null>(null),editName=ref(''),editColor=ref(''),editFavorite=ref(false),editHidden=ref(false),editArchive=ref(false);
+watchUndo(
+ () => ({name:editName.value,color:editColor.value,favorite:editFavorite.value,hidden:editHidden.value,archive:editArchive.value}),
+ old=>{editName.value=old.name;editColor.value=old.color;editFavorite.value=old.favorite;editHidden.value=old.hidden;editArchive.value=old.archive;},
+ {ready:()=>!!editing.value&&!busy.value&&!avatarBusy.value,scope:()=>editing.value?.id},
+);
+watchUndo(()=>showHidden.value,value=>showHidden.value=value);
 async function load(){
  const eventId=catalog.eventId,sequence=++loadSequence;
  if(!eventId){chars.value=[];lists.value=[];loading.value=false;return false;}
@@ -30,7 +37,7 @@ const listBlocked=computed(()=>avatarBusy.value||busy.value||loading.value||memb
 async function refreshLists(){if(avatarBusy.value||busy.value||loading.value||memberBusy.value||addingMembers.value)return;error.value='';notice.value='';if(await load()){if(listId.value&&!currentList.value)listId.value='';notice.value='列表已刷新，请核对后继续操作。';}}
 function openMembers(list:CharacterList){if(listBlocked.value)return;addingMembers.value={...list,members:[...list.members]};error.value='';notice.value='';}
 function closeMembers(){if(!memberBusy.value)addingMembers.value=null;}
-async function addedMembers(count:number,eventId:string,name:string){if(eventId!==catalog.eventId)return;addingMembers.value=null;memberBusy.value=false;query.value='';notice.value=`已将 ${count} 位角色加入「${name}」。`;await load();}
+async function addedMembers(count:number,eventId:string,list:CharacterList,updatedMembers:string[]){if(eventId!==catalog.eventId)return;addingMembers.value=null;rememberListEdit(list,updatedMembers,false);memberBusy.value=false;query.value='';notice.value=`已将 ${count} 位角色加入「${list.name}」。`;await load();}
 
 const names=computed(()=>Array.from(new Set(newNames.value.split(/\n|，|,/).map(x=>x.trim()).filter(Boolean))));const filtered=computed(()=>chars.value.filter(c=>(showHidden.value||(!c.hidden&&!c.archived))&&(!listId.value||lists.value.find(l=>l.id===listId.value)?.members.includes(c.id))&&[c.name,c.japanese_name,...c.aliases??[],c.display_name??''].some(x=>x.toLowerCase().includes(query.value.toLowerCase()))).sort((a,b)=>listId.value?(lists.value.find(l=>l.id===listId.value)!.members.indexOf(a.id)-lists.value.find(l=>l.id===listId.value)!.members.indexOf(b.id)):Number(b.favorite??0)-Number(a.favorite??0)));
 async function op(data:object){await api('/api/admin/events/'+catalog.eventId+'/characters/operations',{...data,operation_id:crypto.randomUUID()});}
@@ -40,6 +47,27 @@ function edit(c:Character){if(avatarBusy.value||busy.value||loading.value||membe
 function closeEditing(){if(!busy.value&&!avatarBusy.value)editing.value=null;}
 async function refreshEditing(){if(!editing.value||busy.value||loading.value||avatarBusy.value)return;const characterId=editing.value.id;error.value='';if(await load()){const current=chars.value.find(c=>c.id===characterId);if(!current){error.value='角色已不存在，请关闭后重新选择。';return;}editing.value=current;editConflict.value=false;notice.value='角色资料已刷新，你的修改已保留。请核对后保存。';}}
 async function save(){if(!editing.value||editConflict.value||avatarBusy.value||busy.value||loading.value||memberBusy.value)return;busy.value=true;error.value='';notice.value='';try{const c=editing.value;if(c.kind==='custom')await op({type:'character.update',id:c.id,expectedVersion:c.version,name:editName.value,color:editColor.value,archived:editArchive.value,...(editAvatar.value!==undefined?{avatar:editAvatar.value}:{})});await op({type:'character.override',id:c.id,expectedVersion:c.override_version??0,color:editColor.value,display_name:c.kind==='custom'?null:editName.value===c.name?null:editName.value,hidden:editHidden.value,favorite:editFavorite.value});await load();editing.value=null;}catch(e){if(e instanceof ApiError&&e.status===409){editConflict.value=true;error.value='角色资料已被修改，你的修改已保留。请先刷新角色资料，核对后再保存。';}else error.value=(e as Error).message;}finally{busy.value=false;}}
+const listUndo=useUndo();
+const listVersions=new Map<string,number>();
+watch(()=>catalog.eventId,()=>{listUndo.clear();listVersions.clear();});
+function rememberListEdit(list:CharacterList,members:string[],archived:boolean){
+ listVersions.set(list.id,list.version+1);
+ listUndo.record(async()=>{
+  if(busy.value||loading.value||addingMembers.value)return;
+  const current=lists.value.find(entry=>entry.id===list.id);
+  if(!current||current.version!==listVersions.get(list.id)||current.name!==list.name||
+     current.position!==list.position||!!current.archived!==archived||JSON.stringify(current.members)!==JSON.stringify(members)){
+   error.value='角色列表已改变，无法安全撤销';return;
+  }
+  busy.value=true;error.value='';
+  try{
+   await op({type:'list.update',id:list.id,expectedVersion:listVersions.get(list.id),name:list.name,archived:!!list.archived,position:list.position,members:list.members});
+   listVersions.set(list.id,listVersions.get(list.id)!+1);
+   await load();listId.value=list.id;notice.value='已撤销角色列表修改';
+  }catch(e){error.value=(e as Error).message;}
+  finally{busy.value=false;}
+ },{page:true});
+}
 async function updateList(list:CharacterList,members:string[],archive=false){
  if(listBlocked.value)return;
  // Lock synchronously, including confirmation and the fresh read after saving.
@@ -48,6 +76,7 @@ async function updateList(list:CharacterList,members:string[],archive=false){
   if(archive&&!await confirmAction('归档此角色列表？角色及历史台词仍会保留。'))return;
   error.value='';notice.value='';
   await op({type:'list.update',id:list.id,expectedVersion:list.version,name:list.name,archived:archive,position:list.position,members});
+  rememberListEdit(list,members,archive);
   if(archive)listId.value='';
   await load();
  }catch(e){

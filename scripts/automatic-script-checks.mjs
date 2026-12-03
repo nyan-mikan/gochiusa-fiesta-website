@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 // Reuse the caller's real HTTP session and isolated test event; never mock D1.
 export async function automaticScriptChecks(request,base){
  let s=await request(base+'/script');
- const original=s.items.map(({id,revision_id,custom_name,custom_type,custom_duration,notes})=>({id,revision_id,custom_name,custom_type,custom_duration,notes}));
+ const original=s.items.map(({id,revision_id,custom_name,custom_type,additional_types,custom_duration,notes})=>({id,revision_id,custom_name,custom_type,additional_types,custom_duration,notes}));
  const start=s.blocks.find(b=>b.at_start&&b.auto_generated);
  assert.equal(s.blocks.filter(b=>b.at_start&&b.auto_generated).length,1);
  assert.equal(start.title,'贺年祭开始');
@@ -28,8 +28,21 @@ export async function automaticScriptChecks(request,base){
  const csv=await request(base+'/program/export');
  assert.ok(csv.includes('"2","","互动"'));
  // A stale program change must not leave an extra automatically created block.
- const staleId=randomUUID();await request(base+'/program',{operation_id:randomUUID(),expectedVersion:s.program.version-1,starts_at:null,items:[...s.items.map(({id,revision_id,custom_name,custom_type,custom_duration,notes})=>({id,revision_id,custom_name,custom_type,custom_duration,notes})),{...a,id:staleId}]},'PUT',409);
+ const staleId=randomUUID();await request(base+'/program',{operation_id:randomUUID(),expectedVersion:s.program.version-1,starts_at:null,items:[...s.items.map(({id,revision_id,custom_name,custom_type,additional_types,custom_duration,notes})=>({id,revision_id,custom_name,custom_type,additional_types,custom_duration,notes})),{...a,id:staleId}]},'PUT',409);
  assert.ok(!(await request(base+'/script')).blocks.some(x=>x.before_program_item_id===staleId));
+ // Undo preserves stable line identities and applies successive edits in reverse order.
+ const currentBlock=s.blocks.find(x=>x.id===aBlockId);
+ const addedId=randomUUID();
+ const added=await request(base+'/script/operations',{type:'line.add',operation_id:randomUUID(),block_id:currentBlock.id,id:addedId,expectedVersion:currentBlock.version,kind:'comment',speaker_id:null,text:'撤销测试',direction:''});
+ const deleted=await request(base+'/script/operations',{type:'line.delete',operation_id:randomUUID(),id:addedId,expectedVersion:1,blockVersion:added.version});
+ const undo=(targetSeq,expectedSeq)=>({type:'script.undo',operation_id:randomUUID(),targetSeq,expectedSeq});
+ await request(base+'/script/operations',undo(added.seq,deleted.seq),'POST',409);
+ const restore=undo(deleted.seq,deleted.seq);
+ const restored=await request(base+'/script/operations',restore);
+ assert.deepEqual(await request(base+'/script/operations',restore),restored);
+ assert.equal((await request(base+'/script')).lines.find(x=>x.id===addedId).text,'撤销测试');
+ await request(base+'/script/operations',undo(added.seq,restored.seq));
+ assert.ok(!(await request(base+'/script')).lines.some(x=>x.id===addedId));
  await save(original);
  assert.ok(!s.blocks.some(x=>x.id===bBlockId),'empty automatic chapter archived');block=s.blocks.find(x=>x.id===aBlockId);assert.equal(block.before_program_item_id,null);assert.equal(block.at_start,0);assert.equal(block.auto_generated,0);assert.equal(block.title,'节目 2');assert.equal(block.anchor_label,'节目 2');assert.ok(s.lines.some(x=>x.id===lineId),'removed program keeps written content');
  const orphanText=await request(base+'/script/export');assert.ok(orphanText.includes('待重新定位的段落'));assert.ok(orphanText.includes('自动段落中保留的内容'),'draft export must retain orphan dialogue');

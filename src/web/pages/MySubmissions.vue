@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import {watchUndo} from '../lib/undo';
 import {confirmAction} from '../lib/dialog';
 import {ref,watch,onMounted} from 'vue';import {api,statusName,displayTime} from '../lib/api';
 interface Row{id:string;public_number:string;title:string;status:string;version:number;event_name:string;delivered:number;updated_at:string}
 const deleting=ref('');
 const rows=ref<Row[]>([]),total=ref(0),page=ref(1),status=ref(''),busy=ref(false),error=ref('');let sequence=0;
 async function load(){const seq=++sequence;busy.value=true;error.value='';try{const result=await api<{items:Row[];total:number}>('/api/submissions?'+new URLSearchParams({page:String(page.value),status:status.value}));if(seq===sequence){rows.value=result.items;total.value=result.total;}}catch(e){if(seq===sequence)error.value=(e as Error).message;}finally{if(seq===sequence)busy.value=false;}}
+watchUndo(()=>status.value,value=>status.value=value);
 watch(status,()=>{page.value=1;void load();});watch(page,()=>void load());onMounted(load);
 async function remove(row:Row){if(deleting.value||!await confirmAction(`删除「${row.title||'未命名草稿'}」？删除后无法继续填写，已上传的文件也会被清理。`))return;deleting.value=row.id;error.value='';try{await api('/api/submissions/'+row.id,{expectedVersion:row.version,operation_id:crypto.randomUUID()},'DELETE');if(rows.value.length===1&&page.value>1)page.value--;else await load();}catch(e){error.value=(e as Error).message;}finally{deleting.value='';}}
 </script>

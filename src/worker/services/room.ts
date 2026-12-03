@@ -1,3 +1,6 @@
+import {formatTypes,distinctTypes,selectedTypes} from '../../shared/program-types';
+import {revisionTypesSql,customTypesSql} from './program-types';
+import {undoScript} from './script-undo';
 import { z } from 'zod';
 import {requireModule,moduleGuard} from './module-access';
 import type {ModuleId} from '../../shared/modules';
@@ -18,7 +21,7 @@ const programTitleSql = "COALESCE(r.title, pi.custom_name, '节目 ' || (pi.posi
 export async function snapshot(env:Env,eventId:string):Promise<Snapshot>{
  const {p}=await context(env,eventId);const r=await env.DB.batch<unknown>([
   sql(env.DB,'SELECT * FROM programs WHERE id=?',p.id),
-  sql(env.DB,`SELECT pi.*,${programTitleSql} AS title,COALESCE(CASE WHEN r.type='其他' AND r.type_other<>'' THEN '其他：'||r.type_other ELSE r.type END,pi.custom_type) AS type,COALESCE(r.duration_seconds,pi.custom_duration) AS duration_seconds FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.program_id=? ORDER BY pi.position`,p.id),
+  sql(env.DB,`SELECT pi.*,${programTitleSql} AS title,COALESCE(r.type,pi.custom_type) AS type,r.type_other,CASE WHEN pi.revision_id IS NULL THEN ${customTypesSql} ELSE ${revisionTypesSql} END AS types_json,COALESCE(r.duration_seconds,pi.custom_duration) AS duration_seconds FROM program_items pi LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE pi.program_id=? ORDER BY pi.position`,p.id),
   sql(env.DB,'SELECT * FROM script_documents WHERE program_id=?',p.id),
   sql(env.DB,`SELECT b.id,b.document_id,CASE WHEN b.auto_generated=1 AND b.before_program_item_id IS NOT NULL THEN ${programTitleSql} ELSE b.title END AS title,b.scene,b.before_program_item_id,b.at_end,b.at_start,b.auto_generated,b.opening,b.anchor_label,b.position,b.estimated_seconds,b.version,b.deleted_at FROM script_blocks b JOIN script_documents d ON d.id=b.document_id LEFT JOIN program_items pi ON pi.id=b.before_program_item_id LEFT JOIN submission_revisions r ON r.id=pi.revision_id WHERE d.program_id=? AND b.deleted_at IS NULL ORDER BY b.position`,p.id),
   sql(env.DB,'SELECT '+lineProjection+' FROM script_lines l JOIN script_blocks b ON b.id=l.block_id JOIN script_documents d ON d.id=b.document_id WHERE d.program_id=? AND l.deleted_at IS NULL AND b.deleted_at IS NULL ORDER BY l.position',p.id),
@@ -29,9 +32,13 @@ export async function snapshot(env:Env,eventId:string):Promise<Snapshot>{
  const program=r[0].results[0] as Program;
  const chars=r[5].results as (Character & {aliases_json:string;sources_json:string})[];
  const lists=r[6].results as CharacterList[];const members=r[7].results as {list_id:string;character_id:string}[];
- return {program,items:r[1].results as ProgramItem[],document:r[2].results[0] as ScriptDocument,blocks:r[3].results as Block[],lines:(r[4].results as Line[]).map(hydrateLine),characters:chars.map(({aliases_json,sources_json,...c})=>{const sources=JSON.parse(sources_json) as NonNullable<Character['sources']>,uploaded=sources.find(s=>s.verification===AVATAR_SOURCE),official=officialPortraits[c.id];return {...c,aliases:JSON.parse(aliases_json),sources:sources.filter(s=>s.verification!==AVATAR_SOURCE),...(uploaded?{avatar_url:uploaded.url}:official?{avatar_url:official.url,avatar_position:official.position}:{} )};}),lists:lists.map(l=>({...l,members:members.filter(m=>m.list_id===l.id).map(m=>m.character_id)})),seq:program.change_seq};
+ const items=(r[1].results as (ProgramItem & {type:string;type_other:string|null;types_json:string})[]).map(({types_json,type_other,...item})=>{
+  const additional:string[]=JSON.parse(types_json);
+  return {...item,additional_types:item.revision_id?[]:additional,type:formatTypes(item.type,additional,type_other??'')};
+ });
+ return {program,items,document:r[2].results[0] as ScriptDocument,blocks:r[3].results as Block[],lines:(r[4].results as Line[]).map(hydrateLine),characters:chars.map(({aliases_json,sources_json,...c})=>{const sources=JSON.parse(sources_json) as NonNullable<Character['sources']>,uploaded=sources.find(s=>s.verification===AVATAR_SOURCE),official=officialPortraits[c.id];return {...c,aliases:JSON.parse(aliases_json),sources:sources.filter(s=>s.verification!==AVATAR_SOURCE),...(uploaded?{avatar_url:uploaded.url}:official?{avatar_url:official.url,avatar_position:official.position}:{} )};}),lists:lists.map(l=>({...l,members:members.filter(m=>m.list_id===l.id).map(m=>m.character_id)})),seq:program.change_seq};
 }
-interface Result {type:string;seq:number;ids?:string[];count?:number;version?:number;id?:string;line?:Line;structure_version?:number;locked?:number}
+interface Result {type:string;seq:number;ids?:string[];count?:number;version?:number;id?:string;line?:Line;structure_version?:number;locked?:number;undo_head?:number}
 function common(env:Env,user:User,sessionHash:string,p:Program,key:string,module:ModuleId){return [
  guard(env.DB,key,'EXISTS(SELECT 1 FROM programs WHERE id=? AND change_seq=?)',p.id,p.change_seq),
  moduleGuard(env.DB,key+'-auth',user,sessionHash,module),
@@ -47,7 +54,10 @@ export async function scriptMutation(env:Env,sessionHash:string,eventId:string,i
  const old=await previous<Result>(env.DB,user,'room:'+eventId,op.operation_id,op);if(old.result)return old.result;
  const key=id(),statements=common(env,user,sessionHash,p,key,'script');const result:Result={type:op.type,seq:p.change_seq+1};let before:unknown=null;
  if(d.locked && op.type!=='script.lock')throw new AppError(409,'主持稿已定稿，请先显式解锁');
- if(op.type.startsWith('line.')){
+ if(op.type==='script.undo'){
+  statements.push(...await undoScript(env.DB,p.id,d.id,user.id,p.change_seq,op.expectedSeq,op.targetSeq));
+  result.undo_head=op.targetSeq-1;before={targetSeq:op.targetSeq};
+ }else if(op.type.startsWith('line.')){
   if(op.type==='line.add'){
    const kind=op.kind??'dialogue';await validateDialogue(env.DB,eventId,kind,op.speaker_id,op.text,op.segments);
    const b=await first<Block>(env.DB,'SELECT * FROM script_blocks WHERE id=? AND document_id=? AND deleted_at IS NULL',op.block_id,d.id);if(!b)throw new AppError(404,'段落不存在');
@@ -85,21 +95,24 @@ export async function scriptMutation(env:Env,sessionHash:string,eventId:string,i
    const siblings=lines.filter(x=>x.block_id===l.block_id),index=siblings.findIndex(x=>x.id===l.id);
    if(l.version!==op.expectedVersion)throw new AppError(409,'台词已改变，请重新检查',{line:l});
    statements.push(guard(env.DB,key+'-entity','EXISTS(SELECT 1 FROM script_lines WHERE id=? AND version=? AND deleted_at IS NULL)',l.id,op.expectedVersion),guard(env.DB,key+'-block','EXISTS(SELECT 1 FROM script_blocks WHERE id=? AND version=?)',l.block_id,op.blockVersion));
+   before=l;
    if(op.type==='line.split'){
     if(op.offset>=l.text.length||(l.text.charCodeAt(op.offset-1)>=0xD800&&l.text.charCodeAt(op.offset-1)<=0xDBFF&&l.text.charCodeAt(op.offset)>=0xDC00&&l.text.charCodeAt(op.offset)<=0xDFFF))throw new AppError(422,'请选择台词中间的拆分位置');
     const [left,right]=splitSegments(dialogueSegments(l),op.offset);
     statements.push(sql(env.DB,'UPDATE script_lines SET text=?,version=version+1,updated_by=?,updated_at=? WHERE id=?',l.segments?'':l.text.slice(0,op.offset),user.id,now(),l.id),...replaceSegments(env.DB,l.id,l.segments?left:undefined));
     siblings.slice(index+1).forEach(x=>statements.push(sql(env.DB,'UPDATE script_lines SET position=position+1 WHERE id=?',x.id)));
     statements.push(sql(env.DB,'INSERT INTO script_lines(id,block_id,speaker_id,text,direction,position,version,updated_by,updated_at,deleted_at,kind,delivery_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',op.new_id,l.block_id,l.speaker_id,l.segments?'':l.text.slice(op.offset),l.direction,l.position+1,1,user.id,now(),null,lineKind(l),l.segments?'segments':'single'),...replaceSegments(env.DB,op.new_id,l.segments?right:undefined));
+    result.ids=[op.new_id];
    }else{
     const next=siblings[index+1];if(!next||next.id!==op.next_id||next.version!==op.nextVersion||lineKind(next)!==lineKind(l))throw new AppError(409,'只能合并相邻且类型相同的条目');
+    before=[l,next];
     if(l.text.length+next.text.length+1>5000)throw new AppError(422,'合并后的台词超过 5000 字');
     const segmented=lineKind(l)==='dialogue'&&(!!l.segments||!!next.segments||l.speaker_id!==next.speaker_id);
     const parts=segmented?[...dialogueSegments(l).map((part,i,all)=>i===all.length-1?{...part,text:part.text+'\n'}:part),...dialogueSegments(next)]:undefined;
     if(parts&&parts.length>50)throw new AppError(422,'合并后的台词超过 50 个片段');
     statements.push(guard(env.DB,key+'-next','EXISTS(SELECT 1 FROM script_lines WHERE id=? AND version=? AND deleted_at IS NULL)',next.id,next.version),sql(env.DB,'UPDATE script_lines SET speaker_id=?,text=?,delivery_mode=?,direction=?,version=version+1,updated_by=?,updated_at=? WHERE id=?',segmented?null:l.speaker_id,segmented?'':l.text+'\n'+next.text,segmented?'segments':'single',[l.direction,next.direction].filter(Boolean).join('；').slice(0,500),user.id,now(),l.id),...replaceSegments(env.DB,l.id,parts),sql(env.DB,'UPDATE script_lines SET deleted_at=?,version=version+1 WHERE id=?',now(),next.id),cleanup(env.DB,key+'-next'));
    }
-   statements.push(sql(env.DB,'UPDATE script_blocks SET version=version+1 WHERE id=?',l.block_id),cleanup(env.DB,key+'-block'));before=l;result.id=l.id;result.version=l.version+1;
+   statements.push(sql(env.DB,'UPDATE script_blocks SET version=version+1 WHERE id=?',l.block_id),cleanup(env.DB,key+'-block'));result.id=l.id;result.version=l.version+1;
   }else if(op.type==='line.reorder'){
    const lines=await all<Line>(env.DB,'SELECT '+lineProjection+' FROM script_lines l JOIN script_blocks b ON b.id=l.block_id WHERE b.id=? AND b.document_id=? AND b.deleted_at IS NULL AND l.deleted_at IS NULL',op.block_id,d.id);
    if(op.ids.length!==lines.length || new Set(op.ids).size!==lines.length || op.ids.some(x=>!lines.some(l=>l.id===x)))throw new AppError(409,'台词结构已改变');
@@ -155,7 +168,6 @@ export async function programMutation(env:Env,sessionHash:string,eventId:string,
   statements.push(sql(env.DB,'UPDATE programs SET locked=?,version=version+1 WHERE id=?',Number(op.locked),p.id));result.locked=Number(op.locked);
   if(!op.locked)statements.push(sql(env.DB,'UPDATE script_documents SET finalized_program_version=NULL,finalized_seq=NULL WHERE id=?',d.id));
  }else{
-  if(op.items.some(x=>!x.revision_id&&/^其他[：:]?$/.test(x.custom_type??'')))throw new AppError(422,'请说明临时节目的具体类型');
   if(p.locked || d.locked)throw new AppError(409,'编排或主持稿已锁定，请先显式解锁');
   if(new Set(op.items.map(x=>x.id)).size!==op.items.length || new Set(op.items.filter(x=>x.revision_id).map(x=>x.revision_id)).size!==op.items.filter(x=>x.revision_id).length)throw new AppError(422,'节目不能重复');
   for(const oldItem of snap.items)if(!op.items.some(x=>x.id===oldItem.id)){
@@ -164,9 +176,18 @@ export async function programMutation(env:Env,sessionHash:string,eventId:string,
   }
   op.items.forEach((item,i)=>{
    const existing=snap.items.find(x=>x.id===item.id);if(existing && existing.revision_id!==item.revision_id)throw new AppError(422,'节目引用不能被替换，请移除后重新添加');
+   const additional=item.additional_types;
+   if(!additional && existing?.additional_types?.length)throw new AppError(409,'节目包含多个类型，请刷新后再编辑');
+   if(item.revision_id && additional?.length)throw new AppError(422,'投稿节目使用已通过修订的节目类型');
+   if(!distinctTypes(item.custom_type,additional))throw new AppError(422,'节目类型不能重复');
+   if(selectedTypes(item.custom_type,additional).some(t=>/^其他(?:[：:]\s*)?$/.test(t)))throw new AppError(422,'请说明临时节目的具体类型');
    const customName=item.revision_id ? item.custom_name : item.custom_name || null;
    if(existing)statements.push(sql(env.DB,'UPDATE program_items SET position=?,notes=?,custom_name=?,custom_type=?,custom_duration=? WHERE id=?',i,item.notes,customName,item.custom_type,item.custom_duration,item.id));
    else statements.push(sql(env.DB,'INSERT INTO program_items VALUES(?,?,?,?,?,?,?,?)',item.id,p.id,i,item.revision_id,customName,item.custom_type,item.custom_duration,item.notes));
+   if(JSON.stringify(additional??[])!==JSON.stringify(existing?.additional_types??[])){
+    if(existing?.additional_types?.length)statements.push(sql(env.DB,'DELETE FROM program_item_additional_types WHERE item_id=?',item.id));
+    if(additional?.length)statements.push(sql(env.DB,'INSERT INTO program_item_additional_types(item_id,position,type) SELECT ?,key,value FROM json_each(?)',item.id,JSON.stringify(additional)));
+   }
   });
   statements.push(...automaticBlocks(env.DB,d.id),sql(env.DB,'UPDATE programs SET version=version+1,starts_at=? WHERE id=?',op.starts_at,p.id),sql(env.DB,'UPDATE script_documents SET structure_version=structure_version+1 WHERE id=?',d.id));
  }

@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import {formatTypes} from '../../shared/program-types';
+import {revisionTypesSql} from './program-types';
 import {canAccess} from '../../shared/modules';
 import {moduleGuard,requireModule} from './module-access';
 import { completeSubmission, submissionDraft, type SubmissionDraft, type Submission, type Revision, type User, type Detail, type Review, type Event, type RoleOption, type Category } from '../../shared/models';
@@ -19,6 +21,7 @@ export async function detail(env:Env,user:User,submissionId:string,revisionId?:s
  if(!s || (s.owner_user_id!==user.id && !canAccess(user,'review')))throw new AppError(404,'投稿不存在');
  const revisions=await all<Revision>(env.DB,'SELECT * FROM submission_revisions WHERE submission_id=? ORDER BY revision_no DESC',s.id);
  const r=revisionId?revisions.find(x=>x.id===revisionId):revisions[0];if(!r)throw new AppError(404,'投稿版本不存在');
+ const additionalTypes=(await all<{type:string}>(env.DB,'SELECT type FROM revision_additional_types WHERE revision_id=? ORDER BY position',r.id)).map(row=>row.type);
  const people=await all<{id:string;uid:string|null;name:string}>(env.DB,'SELECT * FROM revision_people WHERE revision_id=?',r.id);
  const contacts=await first<{contact_person_id:string;uploader_person_id:string}>(env.DB,'SELECT * FROM revision_contacts WHERE revision_id=?',r.id);
  const p=(pid?:string)=>{const v=people.find(x=>x.id===pid);return {uid:v?.uid??'',name:v?.name??''};};
@@ -28,7 +31,7 @@ export async function detail(env:Env,user:User,submissionId:string,revisionId?:s
  const uploadedFile=await first<{id:string;filename:string;size:number;content_type:string;state:string}>(env.DB,'SELECT u.id,u.filename,u.size,u.content_type,u.state FROM uploads u WHERE u.id IN (SELECT upload_id FROM revision_uploads WHERE revision_id=? UNION ALL SELECT upload_id FROM revision_deliveries WHERE revision_id=?)',r.id,r.id);
  const delivery=await first<{created_at:string}>(env.DB,'SELECT created_at FROM revision_deliveries WHERE revision_id=?',r.id);
  const category=await first<Category>(env.DB,'SELECT * FROM bili_categories WHERE id=?',r.category_id);const limit=category?.verified_at?category.staff_limit:null;
- return {delivery_at:delivery?.created_at??null,category_name:category?.name??null,staff_limit:limit??null,staff_limit_verified:!!category?.verified_at,warnings:limit&&contributors.length>limit?[`制作人员 ${contributors.length} 人，超过已核实的联投上限 ${limit} 人，请安排平台投稿人员；完整名单已保留。`]:[],uploaded_file:uploadedFile??null,submission:s,revision:r,revisions,reviews,role_labels:Object.fromEntries(labels.map(x=>[x.id,x.label])),form:{upload_id:uploadedFile?.id??null,type_other:(r as Revision & {type_other:string}).type_other,category_other:(r as Revision & {category_other:string}).category_other,title:r.title,type:r.type,description:r.description,duration_seconds:r.duration_seconds,category_id:r.category_id,delivery_url:r.delivery_url,access_notes:r.access_notes,notes:r.notes,contact:p(contacts?.contact_person_id),uploader:p(contacts?.uploader_person_id),contributors:contributors.map(x=>({...p(x.person_id),role_option_id:x.role_option_id,work_detail:x.work_detail,role_other:x.role_other}))},
+ return {delivery_at:delivery?.created_at??null,category_name:category?.name??null,staff_limit:limit??null,staff_limit_verified:!!category?.verified_at,warnings:limit&&contributors.length>limit?[`制作人员 ${contributors.length} 人，超过已核实的联投上限 ${limit} 人，请安排平台投稿人员；完整名单已保留。`]:[],uploaded_file:uploadedFile??null,submission:s,revision:r,revisions,reviews,role_labels:Object.fromEntries(labels.map(x=>[x.id,x.label])),form:{upload_id:uploadedFile?.id??null,type_other:(r as Revision & {type_other:string}).type_other,category_other:(r as Revision & {category_other:string}).category_other,title:r.title,type:r.type,additional_types:additionalTypes,description:r.description,duration_seconds:r.duration_seconds,category_id:r.category_id,delivery_url:r.delivery_url,access_notes:r.access_notes,notes:r.notes,contact:p(contacts?.contact_person_id),uploader:p(contacts?.uploader_person_id),contributors:contributors.map(x=>({...p(x.person_id),role_option_id:x.role_option_id,work_detail:x.work_detail,role_other:x.role_other}))},
  ...(user.role==='admin'?{notifications:await all<{id:string;status:string;attempts:number;last_error:string|null}>(env.DB,'SELECT id,status,attempts,last_error FROM email_outbox WHERE submission_id=? ORDER BY created_at DESC',s.id)}:{})};
 }
 export async function createDraft(env:Env,user:User,input:unknown){
@@ -45,7 +48,9 @@ export async function saveDraft(env:Env,user:User,sid:string,input:unknown){
  const data=parse(z.object({expectedVersion:z.number().int().min(1),form:submissionDraft}).strict(),input);const d=await detail(env,user,sid);
  if(d.submission.owner_user_id!==user.id)throw new AppError(403,'仅投稿者本人可以修改');
  if(!['draft','rejected'].includes(d.submission.status))throw new AppError(409,'审核期间和已通过的投稿不能修改');
- const f=data.form;if(f.delivery_url||f.access_notes)throw new AppError(422,'作品交付只支持上传视频');if(f.upload_id)await requireVideoUpload(env,sid,f.upload_id);const canonical=(v:string)=>v?v.replace(/^0+/,''):null;
+ const f=data.form;
+ if(!f.additional_types && d.form.additional_types?.length)throw new AppError(409,'节目包含多个类型，请刷新后再编辑');
+ if(f.delivery_url||f.access_notes)throw new AppError(422,'作品交付只支持上传视频');if(f.upload_id)await requireVideoUpload(env,sid,f.upload_id);const canonical=(v:string)=>v?v.replace(/^0+/,''):null;
  const seen=new Set<string>();for(const p of f.contributors){const u=canonical(p.uid);if(u && seen.has(u))throw new AppError(422,'同一 UID 不能重复');if(u)seen.add(u);}
  const names=new Map<string,string>();for(const p of [f.contact,f.uploader,...f.contributors]){const u=canonical(p.uid);if(u && names.has(u) && names.get(u)!==p.name)throw new AppError(422,'同一 UID 的名称需要一致');if(u)names.set(u,p.name);if(u && !/^[0-9]+$/.test(u))throw new AppError(422,'UID 必须是数字字符串');}
  const copy=!!d.revision.submitted_at;const rid=copy?id():d.revision.id;const key=id();const time=now();const statements=[
@@ -54,6 +59,8 @@ export async function saveDraft(env:Env,user:User,sid:string,input:unknown){
  ];
  if(copy)statements.push(sql(env.DB,'INSERT INTO submission_revisions(id,submission_id,revision_no,feedback_email,created_at) VALUES(?,?,?,?,?)',rid,sid,d.revision.revision_no+1,user.email,time));
  statements.push(sql(env.DB,'UPDATE submission_revisions SET title=?,type=?,description=?,duration_seconds=?,category_id=?,delivery_url=?,access_notes=?,notes=?,type_other=?,category_other=? WHERE id=?',f.title,f.type,f.description,f.duration_seconds,f.category_id||null,f.delivery_url,f.access_notes,f.notes,f.type_other,f.category_other,rid));
+ if(!copy)statements.push(sql(env.DB,'DELETE FROM revision_additional_types WHERE revision_id=?',rid));
+ if(f.additional_types?.length)statements.push(sql(env.DB,'INSERT INTO revision_additional_types(revision_id,position,type) SELECT ?,key,value FROM json_each(?)',rid,JSON.stringify(f.additional_types)));
  if(!copy)statements.push(sql(env.DB,'DELETE FROM contributors WHERE revision_id=?',rid),sql(env.DB,'DELETE FROM revision_contacts WHERE revision_id=?',rid),sql(env.DB,'DELETE FROM revision_people WHERE revision_id=?',rid));
  const people=new Map<string,string>();const personId=(p:{name:string;uid:string})=>{const u=canonical(p.uid),mapKey=u??id();let pid=people.get(mapKey);if(!pid){pid=id();people.set(mapKey,pid);statements.push(sql(env.DB,'INSERT INTO revision_people VALUES(?,?,?,?)',pid,rid,u,p.name));}return pid;};
  const contact=personId(f.contact),uploader=personId(f.uploader);statements.push(sql(env.DB,'INSERT INTO revision_contacts VALUES(?,?,?)',rid,contact,uploader));
@@ -97,11 +104,13 @@ export async function review(env:Env,user:User,hash:string,sid:string,input:unkn
 }
 export async function listSubmissions(env:Env,query:URLSearchParams){
  const page=Math.max(1,Number(query.get('page'))||1),limit=20;const values:unknown[]=[];let where="s.deleted_at IS NULL AND s.status<>'draft'";
- for(const [key,field]of [['event','s.event_id'],['status','s.status'],['type','r.type']] as const){if(query.get(key)){where+=' AND '+field+'=?';values.push(query.get(key));}}
+ for(const [key,field]of [['event','s.event_id'],['status','s.status']] as const){if(query.get(key)){where+=' AND '+field+'=?';values.push(query.get(key));}}
+ const type=query.get('type');if(type){where+=' AND (r.type=? OR EXISTS(SELECT 1 FROM revision_additional_types t WHERE t.revision_id=r.id AND t.type=?))';values.push(type,type);}
  const planned=query.get('planned');if(planned==='yes'||planned==='no')where+=` AND ${planned==='no'?'NOT ':''}EXISTS(SELECT 1 FROM program_items pi JOIN submission_revisions pr ON pr.id=pi.revision_id WHERE pr.submission_id=s.id)`;
  if(query.get('q')){where+=' AND (r.title LIKE ? OR p.name LIKE ? OR p.uid LIKE ?)';values.push(...Array(3).fill('%'+query.get('q')+'%'));}
  const from=' FROM submissions s JOIN submission_revisions r ON r.submission_id=s.id AND r.revision_no=(SELECT MAX(revision_no) FROM submission_revisions WHERE submission_id=s.id) LEFT JOIN revision_contacts rc ON rc.revision_id=r.id LEFT JOIN revision_people p ON p.id=rc.contact_person_id WHERE '+where;
- return {page,total:(await first<{n:number}>(env.DB,'SELECT COUNT(*) AS n'+from,...values))?.n??0,items:await all<Submission & {title:string;type:string;duration_seconds:number;revision_id:string;contact_name:string;contact_uid:string;planned:number}>(env.DB,'SELECT s.*,r.title,r.type,r.duration_seconds,r.id AS revision_id,p.name AS contact_name,p.uid AS contact_uid,EXISTS(SELECT 1 FROM program_items pi WHERE pi.revision_id=r.id) AS planned,'+deliveryPresent+' AS delivered'+from+' ORDER BY s.updated_at DESC LIMIT ? OFFSET ?',...values,limit,(page-1)*limit)};
+ const rows=await all<Submission & {title:string;type:string;type_other:string;types_json:string;duration_seconds:number;revision_id:string;contact_name:string;contact_uid:string;planned:number}>(env.DB,'SELECT s.*,r.title,r.type,r.type_other,'+revisionTypesSql+' AS types_json,r.duration_seconds,r.id AS revision_id,p.name AS contact_name,p.uid AS contact_uid,EXISTS(SELECT 1 FROM program_items pi WHERE pi.revision_id=r.id) AS planned,'+deliveryPresent+' AS delivered'+from+' ORDER BY s.updated_at DESC LIMIT ? OFFSET ?',...values,limit,(page-1)*limit);
+ return {page,total:(await first<{n:number}>(env.DB,'SELECT COUNT(*) AS n'+from,...values))?.n??0,items:rows.map(({types_json,type_other,...row})=>({...row,type:formatTypes(row.type,JSON.parse(types_json),type_other)}))};
 }
 
 export async function deleteDraft(env:Env,user:User,hash:string,sid:string,input:unknown){

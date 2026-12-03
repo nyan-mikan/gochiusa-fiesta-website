@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo} from '../lib/undo';
 import ModalDialog from '../components/ModalDialog.vue';
 import {modules,type ModuleId} from '../../shared/modules';
 import { onMounted, ref } from 'vue';
@@ -7,6 +8,7 @@ import { confirmAction } from '../lib/dialog';
 import type { ManagedUser } from '../../shared/models';
 const editing=ref<ManagedUser|null>(null),selectedModules=ref<ModuleId[]>([]);
 function editModules(user:ManagedUser){editing.value=user;selectedModules.value=[...user.modules];}
+watchUndo(()=>selectedModules.value,value=>selectedModules.value=value,{ready:()=>!!editing.value&&!busy.value,scope:()=>editing.value?.id});
 async function saveModules(){if(!editing.value||busy.value)return;busy.value=true;error.value='';try{await api('/api/admin/users/modules',{user_id:editing.value.id,expected_version:editing.value.version,modules:selectedModules.value,operation_id:crypto.randomUUID()},'PUT');editing.value=null;success.value='模块权限已保存，该账号需重新登录。';await load();}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
 const users=ref<ManagedUser[]>([]),total=ref(0),page=ref(1),pageSize=30,search=ref(''),newEmail=ref(''),busy=ref(false),error=ref(''),success=ref('');
 async function load(){const r=await api<{users:ManagedUser[];total:number;page:number}>('/api/admin/users?'+new URLSearchParams({search:search.value,page:String(page.value)}));users.value=r.users;total.value=r.total;}

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {watchUndo,useUndo} from '../lib/undo';
 import {formatFileSize} from '../lib/file-size';
 import ModalDialog from '../components/ModalDialog.vue';
 import {canAccess} from '../../shared/modules';
@@ -19,7 +20,10 @@ function restore(){reset(false);try{const saved=JSON.parse(localStorage.getItem(
 function reset(remove=true){if(remove)localStorage.removeItem(storageKey());name.value=session.user?.nickname??'';text.value='';file.value=null;draftId.value='';audioName.value='';audioVersion.value='';removeId.value='';version.value=1;createId.value=crypto.randomUUID();submitId.value=crypto.randomUUID();lastPayload.value='';}
 let loadSequence=0;
 async function load(){const sequence=++loadSequence,eventId=catalog.eventId;if(!eventId)return;loading.value=true;try{const data=await api<WishList>(`/api/wishes?event_id=${encodeURIComponent(eventId)}&page=${page.value}`);if(sequence!==loadSequence)return;items.value=data.items;total.value=data.total;ready.value=data.audio_ready;hasSubmitted.value=data.has_submitted;const existing=data.items.find(w=>w.status==='draft');if(!hasSubmitted.value&&!draftId.value&&existing){draftId.value=existing.id;version.value=existing.version;audioName.value=existing.filename??'';audioVersion.value=existing.audio_version??'';if(!name.value)name.value=existing.display_name==='未署名'?(session.user?.nickname??''):existing.display_name;if(!text.value)text.value=existing.text;backup();}}catch(e){if(sequence===loadSequence)error.value=(e as Error).message;}finally{if(sequence===loadSequence)loading.value=false;}}
-function pickFile(selected:File){if(busy.value||!ready.value||!admin.value||audioName.value)return;error.value='';if(!selected.size||selected.size>MAX_WISH_AUDIO_SIZE){error.value='请选择不超过 20 MB 的音频文件';return;}file.value=selected;}
+function pickFile(selected:File){if(busy.value||!ready.value||!admin.value||audioName.value)return;error.value='';if(!selected.size||selected.size>MAX_WISH_AUDIO_SIZE){error.value='请选择不超过 20 MB 的音频文件';return;}const previous=file.value;file.value=selected;audioUndo.record(()=>{if(!busy.value&&!hasSubmitted.value)file.value=previous;});}
+watchUndo(()=>[name.value,text.value] as const,([oldName,oldText])=>{name.value=oldName;text.value=oldText;},{ready:()=>!busy.value&&!loading.value&&!hasSubmitted.value,scope:()=>catalog.eventId});
+const audioUndo=useUndo();
+watch(()=>catalog.eventId,audioUndo.clear);
 function resume(wish:Wish){if(draftId.value===wish.id){audioName.value=wish.filename??audioName.value;audioVersion.value=wish.audio_version??'';notice.value='草稿内容已保留，可以继续投稿';return;}name.value=wish.display_name==='未署名'?'':wish.display_name;text.value=wish.text;draftId.value=wish.id;version.value=wish.version;audioName.value=wish.filename??'';audioVersion.value=wish.audio_version??'';removeId.value='';file.value=null;notice.value='已恢复草稿，可以继续填写并提交';backup();}
 async function submit(){if(busy.value||!preview.value)return;preview.value=false;error.value='';notice.value='';if(hasSubmitted.value){error.value='每个账号在同一活动只能投稿一则祝福语';return;}if(!name.value.trim()){error.value='请填写署名';return;}if(!text.value.trim()){error.value='请填写祝福语文本';return;}
  busy.value=true;const eventId=catalog.eventId;try{progress.value='正在准备投稿…';if(!draftId.value){const draft=await api<{id:string;version:number}>('/api/wishes',{event_id:eventId,operation_id:createId.value});draftId.value=draft.id;version.value=draft.version;backup();}

@@ -16,6 +16,7 @@ export function scriptEditor(){
  const clientId=crypto.randomUUID();let releaseLease:()=>void=()=>{};
  const leaseReady=navigator.locks?new Promise<void>(ready=>{void navigator.locks.request('usagi-script-client:'+clientId,async()=>{ready();await new Promise<void>(resolve=>releaseLease=resolve);});}):Promise.resolve();
  let eventId='',prefix='',socket:WebSocket|null=null,poll:ReturnType<typeof setInterval>|null=null,timer:ReturnType<typeof setTimeout>|null=null,refreshing:Promise<boolean>|null=null,working:Promise<void>|null=null,firstEdit=0,generation=0,disposed=false,syncError='';
+ let undoTargets:number[]=[];
  const dirty=computed(()=>Object.keys(pending.value).length+Object.keys(creating.value).length),conflicts=computed(()=>Object.values(pending.value).filter(p=>p.conflict||p.error));
  async function refresh(force=false):Promise<boolean>{
   if(disposed)return false;
@@ -32,6 +33,11 @@ export function scriptEditor(){
  }
  function acknowledge(ack:Ack){
   if(!s.value)return;
+  if(ack.type==='script.lock')undoTargets=[];
+  else if(ack.type!=='script.undo' && ack.seq>=s.value.seq && !undoTargets.includes(ack.seq)){
+   undoTargets.push(ack.seq);
+   if(undoTargets.length>60)undoTargets.shift();
+  }
   if(ack.line){const i=s.value.lines.findIndex(l=>l.id===ack.line!.id);if(i>=0&&s.value.lines[i]!.version<=ack.line.version)s.value.lines[i]=ack.line;
    else if(i<0&&ack.type==='line.add'){for(const l of s.value.lines)if(l.block_id===ack.line.block_id&&l.position>=ack.line.position)l.position++;s.value.lines.push(ack.line);}
    if(ack.type==='line.add'&&ack.version){const b=s.value.blocks.find(b=>b.id===ack.line!.block_id);if(b)b.version=Math.max(b.version,ack.version);}
@@ -41,7 +47,7 @@ export function scriptEditor(){
  }
  function stop(dispose=true){disposed=dispose;if(dispose)releaseLease();generation++;socket?.close();socket=null;if(poll)clearInterval(poll);poll=null;if(timer)clearTimeout(timer);timer=null;firstEdit=0;}
  async function open(id:string){
-  if(working)await working;await leaseReady;stop(false);const currentGeneration=generation;eventId=id;prefix=session.user!.id+':'+id+':';s.value=null;syncedSeq.value=-1;pending.value={};creating.value={};error.value='';
+  if(working)await working;await leaseReady;stop(false);const currentGeneration=generation;eventId=id;prefix=session.user!.id+':'+id+':';s.value=null;syncedSeq.value=-1;undoTargets=[];pending.value={};creating.value={};error.value='';
   try{const rows=await storage('read');for(const row of rows){if(!row.key.startsWith(prefix))continue;
    const restore=async()=>{if(row.client_id!==clientId){const previousKey=row.key;row.client_id=clientId;row.key=prefix+clientId+':'+crypto.randomUUID();await storage('put',row);await storage('delete',previousKey);}if(pending.value[row.id]){row.error='同一句存在多份本地未确认稿，请手动合并。';pending.value[row.id]!.error=row.error;pending.value[row.key]=row;}else pending.value[row.id]=row;};
    if(row.client_id===clientId||!row.client_id)await restore();else if(navigator.locks)await navigator.locks.request('usagi-script-client:'+row.client_id,{ifAvailable:true},async lock=>{if(lock)await restore();});else error.value='浏览器不支持跨窗口恢复锁，请在支持 Web Locks 的浏览器恢复原有草稿。';
@@ -176,6 +182,20 @@ export function scriptEditor(){
   if(op.type==='block.add')void refresh(true);else await refresh(true);
   return ack;
  }
+ async function undo(){
+  if(!s.value||s.value.document.locked)return;
+  const currentGeneration=generation;
+  await flush();
+  if(generation!==currentGeneration)return;
+  if(dirty.value){error.value='请先处理未保存或冲突的台词，再撤销';return;}
+  const targetSeq=undoTargets.at(-1);
+  if(!targetSeq||!s.value)return;
+  try{
+   await operation({type:'script.undo',operation_id:crypto.randomUUID(),expectedSeq:s.value.seq,targetSeq});
+   undoTargets.pop();
+   error.value='';
+  }catch(e){error.value=(e as Error).message;}
+ }
  function composing(id:string,active:boolean){if(active)composition.add(id);else{composition.delete(id);schedule();}}
- return {s,syncedSeq,creating,lines,createLine,retryLine,pending,error,state,saving,dirty,conflicts,open,stop,refresh,view,edit,editConflict,flush,resolve,operation,composing};
+ return {s,syncedSeq,creating,lines,createLine,retryLine,pending,error,state,saving,dirty,conflicts,open,stop,refresh,view,edit,editConflict,flush,resolve,operation,composing,undo};
 }
